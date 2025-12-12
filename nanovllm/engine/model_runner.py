@@ -12,9 +12,41 @@ from nanovllm.utils.context import set_context, get_context, reset_context
 from nanovllm.utils.loader import load_model
 
 
+"""
+model_runner.py
+负责在单进程或多进程环境中承载模型推理工作：
+- 初始化分布式进程组/设备、加载模型与 KV cache
+- 提供通过共享内存与事件进行主/子进程间 RPC 的简单机制
+- 执行 prefill/decode 的推理、采样与上下文管理
+所有改动仅限注释，未更改逻辑。
+"""
+
+
 class ModelRunner:
 
+    """在每个进程中运行模型的封装类。
+
+    Attributes
+    ----------
+    config: Config
+        运行时配置，包含模型路径、并行度、kv cache 设置等。
+    world_size: int
+        张量并行进程数，用于决定是否需要共享内存 RPC。
+    rank: int
+        当前进程的 rank。rank=0 为主进程，其余为从进程。
+    event: Event | list[Event]
+        进程间同步原语，rank=0 时为事件列表，其他 rank 为单个事件。
+    """
+
     def __init__(self, config: Config, rank: int, event: Event | list[Event]):
+        """完成模型与运行环境的初始化。
+
+        步骤：
+        1. 初始化 torch.distributed 进程组以及 GPU 上下文。
+        2. 构造 HF 模型、加载权重，并预热/分配 KV cache。
+        3. 如果允许 cudagraph，则提前捕获 decode 图。
+        4. 在多进程场景下建立共享内存与事件用于 RPC。
+        """
         self.config = config
         hf_config = config.hf_config
         self.block_size = config.kvcache_block_size
@@ -48,6 +80,7 @@ class ModelRunner:
                 self.loop()
 
     def exit(self):
+        """释放共享资源与进程组，供 atexit 或显式调用。"""
         if self.world_size > 1:
             self.shm.close()
             dist.barrier()
@@ -59,6 +92,7 @@ class ModelRunner:
         dist.destroy_process_group()
 
     def loop(self):
+        """子进程主循环：持续监听共享内存命令并执行。"""
         while True:
             method_name, args = self.read_shm()
             self.call(method_name, *args)
@@ -66,6 +100,7 @@ class ModelRunner:
                 break
 
     def read_shm(self):
+        """从共享内存读取主进程写入的调用信息。"""
         assert self.world_size > 1 and self.rank > 0
         self.event.wait()
         n = int.from_bytes(self.shm.buf[0:4], "little")
@@ -74,6 +109,7 @@ class ModelRunner:
         return method_name, args
 
     def write_shm(self, method_name, *args):
+        """rank=0 写入调用信息并唤醒所有子进程。"""
         assert self.world_size > 1 and self.rank == 0
         data = pickle.dumps([method_name, *args])
         n = len(data)
@@ -83,12 +119,14 @@ class ModelRunner:
             event.set()
 
     def call(self, method_name, *args):
+        """在当前进程执行方法，必要时先广播到子进程。"""
         if self.world_size > 1 and self.rank == 0:
             self.write_shm(method_name, *args)
         method = getattr(self, method_name, None)
         return method(*args)
 
     def warmup_model(self):
+        """使用最大长度的虚拟序列跑一次，触发 Lazy 初始化并回收峰值内存。"""
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
         max_num_batched_tokens, max_model_len = self.config.max_num_batched_tokens, self.config.max_model_len
@@ -98,6 +136,7 @@ class ModelRunner:
         torch.cuda.empty_cache()
 
     def allocate_kv_cache(self):
+        """根据显存占用动态计算可分配的 KV cache block 数，并写入每一层模块。"""
         config = self.config
         hf_config = config.hf_config
         free, total = torch.cuda.mem_get_info()
@@ -118,12 +157,14 @@ class ModelRunner:
                 layer_id += 1
 
     def prepare_block_tables(self, seqs: list[Sequence]):
+        """将可变长度的 block_table 对齐为矩阵，供 FlashAttention 等 CUDA kernel 使用。"""
         max_len = max(len(seq.block_table) for seq in seqs)
         block_tables = [seq.block_table + [-1] * (max_len - len(seq.block_table)) for seq in seqs]
         block_tables = torch.tensor(block_tables, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         return block_tables
 
     def prepare_prefill(self, seqs: list[Sequence]):
+        """构造 prefill 阶段需要的张量，包括 input_ids/position/slot_mapping。"""
         input_ids = []
         positions = []
         cu_seqlens_q = [0]
@@ -162,6 +203,7 @@ class ModelRunner:
         return input_ids, positions
 
     def prepare_decode(self, seqs: list[Sequence]):
+        """构造 decode 阶段的单 token 批次输入和 slot 映射。"""
         input_ids = []
         positions = []
         slot_mapping = []
@@ -180,6 +222,7 @@ class ModelRunner:
         return input_ids, positions
 
     def prepare_sample(self, seqs: list[Sequence]):
+        """提取温度等采样参数，rank=0 采样器使用。"""
         temperatures = []
         for seq in seqs:
             temperatures.append(seq.temperature)
@@ -188,6 +231,7 @@ class ModelRunner:
 
     @torch.inference_mode()
     def run_model(self, input_ids: torch.Tensor, positions: torch.Tensor, is_prefill: bool):
+        """执行模型前向：prefill 走常规前向，decode 尝试复用 CUDAGraph。"""
         if is_prefill or self.enforce_eager or input_ids.size(0) > 512:
             return self.model.compute_logits(self.model(input_ids, positions))
         else:
@@ -206,6 +250,7 @@ class ModelRunner:
             return self.model.compute_logits(graph_vars["outputs"][:bs])
 
     def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
+        """统一入口：准备输入 -> 前向 -> rank0 采样 -> 清理 context。"""
         input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
         temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
         logits = self.run_model(input_ids, positions, is_prefill)
@@ -215,6 +260,7 @@ class ModelRunner:
 
     @torch.inference_mode()
     def capture_cudagraph(self):
+        """预先构建多个 batch size 的 decode CUDAGraph，用于后续快速复用。"""
         config = self.config
         hf_config = config.hf_config
         max_bs = min(self.config.max_num_seqs, 512)
@@ -249,3 +295,5 @@ class ModelRunner:
             block_tables=block_tables,
             outputs=outputs,
         )
+
+    # 以上方法负责：设备/内存准备、kv cache 分配、prefill/decode 输入构造、使用 cudagraph 加速等
