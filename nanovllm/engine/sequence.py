@@ -23,17 +23,17 @@ class SequenceStatus(Enum):
 
 class Sequence:
     # 每个序列的块大小（与 BlockManager/kvcache_block_size 保持一致）
-    block_size = 256
+    block_size = 256  # 一个block包含的 token 数
     counter = count()
 
     def __init__(self, token_ids: list[int], sampling_params = SamplingParams()):
         # 初始化序列：复制输入 token 列表，保存参数与状态
-        self.seq_id = next(Sequence.counter)
+        self.seq_id = next(Sequence.counter)  # 生成递增的序列 ID
         self.status = SequenceStatus.WAITING
         self.token_ids = copy(token_ids)
         self.last_token = token_ids[-1]
         self.num_tokens = len(self.token_ids)
-        self.num_prompt_tokens = len(token_ids)
+        self.num_prompt_tokens = len(token_ids)  # 初始化时，提示词长度等于总长度
         self.num_cached_tokens = 0
         # block_table 存储该序列对应的 KV cache 块 id 列表
         self.block_table = []
@@ -95,7 +95,7 @@ class Sequence:
                 self.token_ids if self.num_completion_tokens == 0 else self.last_token)
 
     def __setstate__(self, state):
-        # 恢复状态：若不存在生成部分则恢复完整 token 列表，否则只恢复 last_token
+        # 设置状态：若不存在生成部分则恢复完整 token 列表，否则只设置 last_token，此方法暂未用到
         self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens, self.block_table = state[:-1]
         if self.num_completion_tokens == 0:
             self.token_ids = state[-1]

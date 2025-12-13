@@ -40,17 +40,17 @@ class LLMEngine:
         self.tokenizer = AutoTokenizer.from_pretrained(config.model, use_fast=True)
         config.eos = self.tokenizer.eos_token_id
         self.scheduler = Scheduler(config)
-        atexit.register(self.exit)
+        atexit.register(self.exit)  # 程序正常退出时执行
 
     def exit(self):
         # 请求子进程退出并等待它们结束
-        self.model_runner.call("exit")
+        self.model_runner.call("exit")  # 同时也会通过共享内存通知子进程退出
         del self.model_runner
         for p in self.ps:
-            p.join()
+            p.join()  # 等待子进程结束
 
     def add_request(self, prompt: str | list[int], sampling_params: SamplingParams):
-        # 将字符串或 token 列表封装为 Sequence 并交给 Scheduler
+        # 将字符串或 token_id 列表封装为 Sequence 并交给 Scheduler（加入等待队列）
         if isinstance(prompt, str):
             prompt = self.tokenizer.encode(prompt)
         seq = Sequence(prompt, sampling_params)
@@ -61,8 +61,9 @@ class LLMEngine:
         seqs, is_prefill = self.scheduler.schedule()
         token_ids = self.model_runner.call("run", seqs, is_prefill)
         self.scheduler.postprocess(seqs, token_ids)
+        # 如果本次调度后有序列完成生成，收集它们的输出
         outputs = [(seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished]
-        num_tokens = sum(len(seq) for seq in seqs) if is_prefill else -len(seqs)
+        num_tokens = sum(len(seq) for seq in seqs) if is_prefill else - 1 * len(seqs)  # 用正负数区分 prefill/decode
         return outputs, num_tokens
 
     def is_finished(self):
@@ -99,7 +100,7 @@ class LLMEngine:
             self.add_request(prompt, sp)
         outputs = {}
         prefill_throughput = decode_throughput = 0.
-        while not self.is_finished():
+        while not self.is_finished():  # 当Scheduler的等待或运行队列不为空时进行一次调度和推理
             t = perf_counter()
             output, num_tokens = self.step()  # 单步执行推理，获取输出和处理的 token 数
             if use_tqdm:
@@ -111,7 +112,7 @@ class LLMEngine:
                     "Prefill": f"{int(prefill_throughput)}tok/s",
                     "Decode": f"{int(decode_throughput)}tok/s",
                 })
-            for seq_id, token_ids in output:
+            for seq_id, token_ids in output:  # 收集已完成序列的输出
                 outputs[seq_id] = token_ids
                 if use_tqdm:
                     pbar.update(1)

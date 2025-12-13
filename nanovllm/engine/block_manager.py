@@ -42,7 +42,7 @@ class BlockManager:
     def __init__(self, num_blocks: int, block_size: int):
         self.block_size = block_size
         self.blocks: list[Block] = [Block(i) for i in range(num_blocks)]
-        # 从 hash 到 block_id 的映射，用于快速检测相同 token 序列
+        # 从块 hash 到 block_id 的映射，用于快速检测相同 token 序列
         self.hash_to_block_id: dict[int, int] = dict()
         self.free_block_ids: deque[int] = deque(range(num_blocks))
         self.used_block_ids: set[int] = set()
@@ -59,8 +59,8 @@ class BlockManager:
     def _allocate_block(self, block_id: int) -> Block:
         # 从 free 列表分配指定 block_id，并设置初始状态
         block = self.blocks[block_id]
-        assert block.ref_count == 0
-        block.reset()
+        assert block.ref_count == 0  # 确保块先前未使用或已被释放
+        block.reset()  # 设置块为初始分配状态
         self.free_block_ids.remove(block_id)
         self.used_block_ids.add(block_id)
         return self.blocks[block_id]
@@ -81,12 +81,12 @@ class BlockManager:
         h = -1
         cache_miss = False
         for i in range(seq.num_blocks):
-            token_ids = seq.block(i)
+            token_ids = seq.block(i)  # 返回第 i 个块对应的 token 切片
             # 仅当块完全填满时才计算哈希（部分尾块不计算）
             h = self.compute_hash(token_ids, h) if len(token_ids) == self.block_size else -1
             block_id = self.hash_to_block_id.get(h, -1)
             if block_id == -1 or self.blocks[block_id].token_ids != token_ids:
-                # hash 未命中或内容不匹配，认为缓存未命中
+                # hash 未命中或命中但内容不匹配（发生hash冲突），认为缓存未命中
                 cache_miss = True
             if cache_miss:
                 # 缓存未命中时，使用第一个可用的 free block 分配
@@ -96,14 +96,16 @@ class BlockManager:
                 # 缓存命中：增加缓存命中 token 计数并复用/分配对应块
                 seq.num_cached_tokens += self.block_size
                 if block_id in self.used_block_ids:
+                    # 块正在被使用
                     block = self.blocks[block_id]
                     block.ref_count += 1
                 else:
+                    # 块先前已被释放，重新分配
                     block = self._allocate_block(block_id)
-            if h != -1:
+            if h != -1:  # 更新块哈希与内容（仅当块填满时）
                 block.update(h, token_ids)
                 self.hash_to_block_id[h] = block_id
-            seq.block_table.append(block_id)
+            seq.block_table.append(block_id)  # 更新序列的块表
 
     def deallocate(self, seq: Sequence):
         # 释放序列占用的所有块，按逆序减少引用计数并回收空闲块
@@ -116,13 +118,13 @@ class BlockManager:
         seq.block_table.clear()
 
     def can_append(self, seq: Sequence) -> bool:
-        # 判断是否可以在 decode 阶段为序列追加 token（是否有空闲块可供分配）
+        # 判断是否可以在 decode 阶段为序列追加 token（刚好需要分配一个新块时，检查是否有空闲块可供分配；否则总是返回 True）
         return len(self.free_block_ids) >= (len(seq) % self.block_size == 1)
 
     def may_append(self, seq: Sequence):
         # 在 decode 时尝试追加一个 token：
         # - 当新 token 触发新块分配条件时，从 free 中分配
-        # - 当填满上一个块时，计算哈希并将该块加入 hash cache
+        # - 当填满上一个块时，计算该块的哈希并将该块加入 hash cache
         block_table = seq.block_table
         last_block = self.blocks[block_table[-1]]
         if len(seq) % self.block_size == 1:

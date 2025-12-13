@@ -37,41 +37,45 @@ class Scheduler:
 
     def schedule(self) -> tuple[list[Sequence], bool]:
         # 返回一批待处理序列以及一个布尔值 indicating 是否为 prefill 阶段
-        # 先尝试做 prefill（尽量把 prompt 填进 KV cache）
+        # 先尝试做等待序列的 prefill（或之前被抢占的序列的recompute）（尽量把 prompt 填进 KV cache）
         scheduled_seqs = []
         num_seqs = 0
         num_batched_tokens = 0
-        while self.waiting and num_seqs < self.max_num_seqs:
-            seq = self.waiting[0]
+        while self.waiting and num_seqs < self.max_num_seqs:  # 当前有等待序列且未超出最大序列数
+            seq = self.waiting[0]  # 查看等待队列头部的序列
             if num_batched_tokens + len(seq) > self.max_num_batched_tokens or not self.block_manager.can_allocate(seq):
-                break
+                break  # 若超出设定的最大批处理token数量或空余内存已无法为序列分配块，则停止选择序列
             num_seqs += 1
-            self.block_manager.allocate(seq)
-            num_batched_tokens += len(seq) - seq.num_cached_tokens
-            seq.status = SequenceStatus.RUNNING
-            self.waiting.popleft()
-            self.running.append(seq)
-            scheduled_seqs.append(seq)
+            self.block_manager.allocate(seq)  # 为选中的序列分配块
+            num_batched_tokens += len(seq) - seq.num_cached_tokens  # 更新本次调度要批处理的token总数
+            seq.status = SequenceStatus.RUNNING  # 更新序列状态为 RUNNING
+            self.waiting.popleft()  # 从等待队列中移除该序列
+            self.running.append(seq)  # 将该序列加入运行队列
+            scheduled_seqs.append(seq)  # 将该序列加入本次调度结果列表
         if scheduled_seqs:
             return scheduled_seqs, True
 
         # 如果没有 prefill，转为 decode 阶段：从 running 中挑出能继续 decode 的序列
         while self.running and num_seqs < self.max_num_seqs:
-            seq = self.running.popleft()
+            seq = self.running.popleft()  # 查看运行队列头部的序列
             while not self.block_manager.can_append(seq):
+                # 无法为该序列追加新token时，尝试抢占其他运行中的序列以释放块
                 if self.running:
-                    # 抢占（preempt）某个正在运行的序列，回收其块
-                    self.preempt(self.running.pop())
+                    # 如果还有其他运行中的序列，抢占运行队列尾部的序列，回收其块并将其放到等待队列头部
+                    self.preempt(self.running.pop())  # 之后再次尝试为当前序列追加token
                 else:
+                    # 已经没有运行中序列可抢占了，抢占自己，将该序列放回等待队列头部。# TODO: 这里存在未处理的边界情况，将触发断言（实际上会死锁），可再尝试一次prefill？
                     self.preempt(seq)
-                    break
+                    break  # 不会执行 else
             else:
+                # 可追加时，为该序列追加token，可能会分配新块/计算哈希，并加入调度结果
                 num_seqs += 1
                 self.block_manager.may_append(seq)
                 scheduled_seqs.append(seq)
+
         assert scheduled_seqs
-        # 将选出的序列放回 running 队列头部，以保留顺序语义
-        self.running.extendleft(reversed(scheduled_seqs))
+        # 将选出的序列放回 running 队列头部，保留decode先后顺序
+        self.running.extendleft(reversed(scheduled_seqs))  # 抵消 extendleft 反转效果的影响
         return scheduled_seqs, False
 
     def preempt(self, seq: Sequence):
