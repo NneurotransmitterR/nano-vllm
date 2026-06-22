@@ -113,6 +113,8 @@ class LLMEngine:
                     "Decode": f"{int(decode_throughput)}tok/s",
                 })
             for seq_id, token_ids in output:  # 收集已完成序列的输出
+                # 计算已完成序列的端到端延迟
+                
                 outputs[seq_id] = token_ids
                 if use_tqdm:
                     pbar.update(1)
